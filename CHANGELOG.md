@@ -6,6 +6,8 @@ Write entries in the Unreleased section below as work happens. `scripts/cut-rele
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-26
+
 ### First release
 
 `uc lock` shows which of your private folders and files are open to other accounts, and locks them when you ask. `uc` runs uc tools by name, as `uc lock`.
