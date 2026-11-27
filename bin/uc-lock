@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""uc-lock: show what is too open in your private folders, and lock it when asked.
+
+Version 0.5.0, provisional. A rough first script, to try and adjust.
+
+Known folders:
+  built in   ~/.ssh, GnuPG's home ($GNUPGHOME, else ~/.gnupg, or AppData/Roaming/gnupg
+             on Windows), and ~/.config/uc
+  your own   listed in ~/.config/uc/lock.yml, with the permissions each may keep
+
+Rules, for every known folder unless your config allows more:
+  - folders are 0700, and files and sockets have no group or other permissions
+  - your own permissions are never removed, so scripts and git hooks stay executable
+  - symlinks, and files owned by another account, are reported, never changed
+  - your home folder is not writable by group or others
+Permissions in the config are the most a folder or file may keep for group and
+others. uc lock only removes permissions; it never adds any back.
+
+It reads no file's contents, only modes and owners (lstat), and never follows a
+symlink. It prints paths as ~/..., never your home's real path and never a value.
+
+Usage, as uc lock or uc-lock:
+  uc lock                      show what is too open in the known folders; change nothing
+  uc lock PATH ...             show what is too open in those paths, anywhere
+  uc lock --apply              lock the known folders
+  uc lock --apply PATH ...     lock only those paths, inside a known folder
+  uc lock --apply --force PATH lock another folder under your home, after a warning and a typed yes
+  uc lock --policy             list the known folders and what each may keep
+  uc lock --summary            print counts only, no paths (for use from a session)
+
+Exit status: 0 nothing open, 1 something open, 2 refused or failed.
+
+Never locked, even with --force or a config entry: your home folder itself,
+anything outside it, a path through a symlink, and anything when run as root.
+
+The config file needs PyYAML. Without it, or when the file is malformed or
+writable by others, uc lock shows with the built-in folders only and refuses
+--apply, so a broken config never leaves a folder you listed unlocked silently.
+
+In a git repository you lock, run once: git config core.sharedRepository 0600
+so git creates its own files private. Files you create follow your umask: run
+uc lock --apply after adding files, or work with umask 077.
+
+On Windows, modes mean little: the known folders' access lists are checked and
+fixed with icacls instead, config permissions are not used, and --force is not
+supported. The Windows branch is untested.
+"""
+
+import argparse
+import fnmatch
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+VERSION = "0.5.0"
+
+HOME = Path.home()
+CONFIG = HOME / ".config" / "uc" / "lock.yml"
+OWNER = 0o700
+GROUP_OTHER = 0o077
+WORLD_WRITE = 0o002
+MODE_TEXT = re.compile(r"^0?[0-7]{3}$")
+
+
+def gnupg_home():
+    """GnuPG's own rule: $GNUPGHOME, else ~/.gnupg, or AppData/Roaming/gnupg on Windows."""
+    given = os.environ.get("GNUPGHOME")
+    if given:
+        return Path(os.path.abspath(os.path.expanduser(given)))
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        return Path(appdata) / "gnupg" if appdata else HOME / "AppData" / "Roaming" / "gnupg"
+    return HOME / ".gnupg"
+
+
+def shown(path):
+    """A path as ~/..., so the home folder's name is never printed."""
+    if path == HOME:
+        return "~"
+    try:
+        return "~/" + str(path.relative_to(HOME))
+    except ValueError:
+        return str(path)
+
+
+def under(path, folder):
+    return path == folder or folder in path.parents
+
+
+class Policy:
+    """What one known folder may keep, for group and others."""
+
+    def __init__(self, path, source, folder_max=0, file_max=0, patterns=None):
+        self.path = path
+        self.source = source
+        self.folder_max = folder_max & GROUP_OTHER
+        self.file_max = file_max & GROUP_OTHER
+        self.patterns = patterns or {}
+
+    def file_allowed(self, name):
+        for pattern, mode in self.patterns.items():
+            if fnmatch.fnmatchcase(name, pattern):
+                return mode & GROUP_OTHER
+        return self.file_max
+
+
+def builtin_policies():
+    return [
+        Policy(HOME / ".ssh", "built in"),
+        Policy(gnupg_home(), "built in"),
+        Policy(CONFIG.parent, "built in"),
+    ]
+
+
+class ConfigError(Exception):
+    pass
+
+
+def parse_mode(value, where):
+    if not isinstance(value, str) or not MODE_TEXT.match(value):
+        raise ConfigError(f"{where}: a mode must be quoted octal text such as \"0644\", not {value!r}")
+    mode = int(value, 8)
+    if mode & WORLD_WRITE:
+        raise ConfigError(f"{where}: {value} is writable by everyone, which uc lock never allows")
+    return mode
+
+
+def checked_path(text, where):
+    if not isinstance(text, str) or not text.strip():
+        raise ConfigError(f"{where}: path must be text, such as ~/.topsecret")
+    path = Path(os.path.abspath(os.path.expanduser(text)))
+    if path == HOME or HOME not in path.parents:
+        raise ConfigError(f"{where}: {shown(path)} is your home folder or outside it")
+    real_home = HOME.resolve()
+    real_parent = path.parent.resolve()
+    if real_parent != real_home and real_home not in real_parent.parents:
+        raise ConfigError(f"{where}: {shown(path)} reaches outside your home through a symlink")
+    return path
+
+
+def load_config(builtins):
+    """Return (policies added or changed by the config, counts-only paths), or raise ConfigError."""
+    if not CONFIG.exists() and not CONFIG.is_symlink():
+        return [], []
+    if os.name != "nt":
+        st = CONFIG.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ConfigError(f"{shown(CONFIG)} is not a plain file")
+        if st.st_uid != os.getuid():
+            raise ConfigError(f"{shown(CONFIG)} is owned by another account")
+        if st.st_mode & 0o022:
+            raise ConfigError(f"{shown(CONFIG)} is writable by group or others; "
+                              f"run chmod 600 {shown(CONFIG)}")
+    try:
+        import yaml
+    except ImportError:
+        raise ConfigError(f"{shown(CONFIG)} needs PyYAML, which is not installed for this Python")
+    try:
+        data = yaml.safe_load(CONFIG.read_text(encoding="utf-8-sig")) or {}
+    except yaml.YAMLError as error:
+        raise ConfigError(f"{shown(CONFIG)} is not valid YAML: {error}")
+    if not isinstance(data, dict):
+        raise ConfigError(f"{shown(CONFIG)} must be a mapping")
+    unknown = set(data) - {"version", "folders", "counts_only"}
+    if unknown:
+        raise ConfigError(f"{shown(CONFIG)}: unknown keys {sorted(unknown)}")
+    if data.get("version") != 1:
+        raise ConfigError(f"{shown(CONFIG)}: version must be 1")
+
+    builtin_paths = {p.path: p for p in builtins}
+    policies, seen = [], set()
+    for number, entry in enumerate(data.get("folders") or [], 1):
+        where = f"{shown(CONFIG)} folders #{number}"
+        if not isinstance(entry, dict):
+            raise ConfigError(f"{where}: each entry is a mapping with a path")
+        unknown = set(entry) - {"path", "folder_mode", "file_mode", "patterns"}
+        if unknown:
+            raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
+        path = checked_path(entry.get("path"), where)
+        if path in seen:
+            raise ConfigError(f"{where}: {shown(path)} is listed twice")
+        seen.add(path)
+        patterns = {}
+        for pattern, value in (entry.get("patterns") or {}).items():
+            if not isinstance(pattern, str) or "/" in pattern:
+                raise ConfigError(f"{where}: a pattern matches a file name, such as \"*.pub\"")
+            patterns[pattern] = parse_mode(value, f"{where} pattern {pattern}")
+        if path in builtin_paths:
+            if "folder_mode" in entry or "file_mode" in entry:
+                raise ConfigError(f"{where}: {shown(path)} is built in and stays strict; "
+                                  "only patterns may be given for it")
+            base = builtin_paths[path]
+            policies.append(Policy(path, "built in, with your patterns", base.folder_max, base.file_max, patterns))
+            continue
+        folder_max = parse_mode(entry["folder_mode"], f"{where} folder_mode") if "folder_mode" in entry else 0
+        file_max = parse_mode(entry["file_mode"], f"{where} file_mode") if "file_mode" in entry else 0
+        policies.append(Policy(path, "your config", folder_max, file_max, patterns))
+
+    counts_only = [checked_path(text, f"{shown(CONFIG)} counts_only") for text in data.get("counts_only") or []]
+    return policies, counts_only
+
+
+class Report:
+    def __init__(self, summary, counts_only):
+        self.summary = summary
+        self.counts_only = counts_only
+        self.problems = 0
+        self.fixed = 0
+        self.checked = 0
+        self.hidden = 0
+        self.hidden_fixed = 0
+
+    def problem(self, path, text, fixed=False):
+        if fixed:
+            self.fixed += 1
+        else:
+            self.problems += 1
+        if any(under(path, c) for c in self.counts_only):
+            if fixed:
+                self.hidden_fixed += 1
+            else:
+                self.hidden += 1
+            return
+        if not self.summary:
+            print(f"{'fixed' if fixed else 'problem'}: {shown(path)}: {text}")
+
+
+def check_home(report):
+    """A home folder writable by others would let them replace the folders themselves."""
+    if os.name == "nt":
+        return
+    st = HOME.lstat()
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        report.problem(HOME, f"home folder is writable by group or others ({stat.S_IMODE(st.st_mode):04o})")
+
+
+def policy_for(path, policies):
+    """The most specific known folder that holds path, or strict defaults."""
+    matches = [p for p in policies if under(path, p.path)]
+    return max(matches, key=lambda p: len(p.path.parts)) if matches else Policy(path, "default")
+
+
+def check_posix(root, fix, report, policies):
+    uid = os.getuid()
+    stack = [root]
+    while stack:
+        path = stack.pop()
+        try:
+            st = path.lstat()
+        except OSError as error:
+            report.problem(path, f"cannot read its mode: {error.strerror}")
+            continue
+        report.checked += 1
+        mode = stat.S_IMODE(st.st_mode)
+        policy = policy_for(path, policies)
+
+        if stat.S_ISLNK(st.st_mode):
+            report.problem(path, "is a symlink; remove it or replace it with the real file")
+            continue
+        if st.st_uid != uid:
+            report.problem(path, "is owned by another account; change its owner yourself")
+
+        if stat.S_ISDIR(st.st_mode):
+            target = OWNER | (mode & policy.folder_max)
+            kind = "folder"
+            try:
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        stack.append(Path(entry.path))
+            except OSError as error:
+                report.problem(path, f"cannot list it: {error.strerror}")
+        elif stat.S_ISREG(st.st_mode) or stat.S_ISSOCK(st.st_mode):
+            allowed = policy.file_allowed(path.name) if stat.S_ISREG(st.st_mode) else policy.file_max
+            target = mode & (OWNER | allowed)
+            kind = "file" if stat.S_ISREG(st.st_mode) else "socket"
+        else:
+            report.problem(path, "is not a plain file, folder or socket (pipe or device)")
+            continue
+
+        if mode != target:
+            if fix:
+                os.chmod(path, target)  # not a symlink: checked above
+                report.problem(path, f"{kind} mode {mode:04o} set to {target:04o}", fixed=True)
+            else:
+                report.problem(path, f"{kind} mode is {mode:04o}, should be {target:04o}")
+
+
+def check_windows(root, fix, report):
+    """Best effort: the root's ACL should name only the current account."""
+    user = os.environ.get("USERNAME", "")
+    domain = os.environ.get("USERDOMAIN", "")
+    account = f"{domain}\\{user}" if domain else user
+    report.checked += 1
+    try:
+        out = subprocess.run(["icacls", str(root)], capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as error:
+        report.problem(root, f"icacls failed: {error}")
+        return
+    lines = [l.strip() for l in out.splitlines() if ":" in l and not l.lower().startswith("successfully")]
+    principals = set()
+    for i, line in enumerate(lines):
+        entry = line[len(str(root)):].strip() if i == 0 else line
+        principals.add(entry.split(":")[0].strip().lower())
+    others = sorted(p for p in principals if p and p != account.lower() and p != user.lower())
+    inherited = "(i)" in out.lower()
+    if not others and not inherited:
+        return
+    if fix:
+        subprocess.run(["icacls", str(root), "/inheritance:r", "/grant:r", f"{account}:(OI)(CI)F"],
+                       capture_output=True, text=True, check=False)
+        for p in others:
+            subprocess.run(["icacls", str(root), "/remove", p], capture_output=True, text=True, check=False)
+        report.problem(root, "access limited to your account", fixed=True)
+    else:
+        report.problem(root, f"access is not limited to your account ({len(others)} other entries"
+                             f"{', some inherited' if inherited else ''})")
+
+
+def confirm(paths, policies):
+    """Show what --force would change, warn, and ask for a typed yes on the terminal."""
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        print("uc lock: refused: --force needs someone at a terminal to type yes; "
+              "it never runs unattended.", file=sys.stderr)
+        return False
+    preview = Report(summary=True, counts_only=[])
+    for path in paths:
+        if path.exists() or path.is_symlink():
+            check_posix(path, False, preview, policies)
+    names = ", ".join(shown(p) for p in paths)
+    print(f"""
+WARNING: {names} is not a folder uc lock knows.
+Locking makes every folder 0700 and removes group and other permissions from
+every file and socket in it. Anything that shares these files with another
+account, a web server, a group or a service will stop being able to read them.
+There is no undo: uc lock does not record the old modes.
+
+It would change {preview.problems} of {preview.checked} items.
+""", file=sys.stderr)
+    try:
+        answer = input("Type yes to lock it, anything else to stop: ")
+    except EOFError:
+        return False
+    return answer.strip() == "yes"
+
+
+def describe(mode, base):
+    """A limit as the mode it allows at most: base for your own permissions, plus group and other."""
+    return f"{base | (mode & GROUP_OTHER):04o}"
+
+
+def print_policy(policies, counts_only, config_note):
+    print(f"config: {shown(CONFIG)} ({config_note})")
+    print("your own permissions are always kept, so an executable file keeps its x bit")
+    for p in sorted(policies, key=lambda p: str(p.path)):
+        line = f"{shown(p.path)}: folders {describe(p.folder_max, OWNER)}, files up to {describe(p.file_max, 0o600)}"
+        if p.patterns:
+            line += ", " + ", ".join(f"{k} up to {describe(v, 0o600)}" for k, v in p.patterns.items())
+        print(f"{line} ({p.source})")
+    for c in counts_only:
+        print(f"{shown(c)}: counts only, paths not shown")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="uc lock", description=__doc__.splitlines()[0])
+    parser.add_argument("paths", nargs="*", metavar="PATH",
+                        help="only these paths (default: the known folders)")
+    parser.add_argument("--apply", action="store_true", help="lock: remove whatever is too open")
+    parser.add_argument("--force", action="store_true",
+                        help="with --apply, lock a folder under your home that is not a known folder, after a warning")
+    parser.add_argument("--policy", action="store_true", help="list the known folders and what each may keep")
+    parser.add_argument("--summary", action="store_true", help="print counts only, no paths")
+    parser.add_argument("--check", action="store_true", help=argparse.SUPPRESS)  # 0.3.0 name for the default
+    parser.add_argument("--version", action="version", version=f"uc-lock {VERSION}")
+    args = parser.parse_args(argv)
+    showing = not args.apply or args.check
+    if args.check and args.apply:
+        print("uc lock: --check and --apply contradict each other; showing only.", file=sys.stderr)
+    if args.force and showing:
+        print("uc lock: --force only matters with --apply; showing only.", file=sys.stderr)
+
+    builtins = builtin_policies()
+    config_note = "not present"
+    try:
+        added, counts_only = load_config(builtins)
+        if CONFIG.exists():
+            config_note = "read"
+    except ConfigError as error:
+        print(f"uc lock: config ignored: {error}", file=sys.stderr)
+        if not showing:
+            print("uc lock: refused: fix the config before --apply, so nothing you listed is left "
+                  "unlocked by mistake.", file=sys.stderr)
+            return 2
+        added, counts_only, config_note = [], [], "ignored, see above"
+    replaced = {p.path for p in added}
+    policies = [p for p in builtins if p.path not in replaced] + added
+
+    if args.policy:
+        print_policy(policies, counts_only, config_note)
+        return 0
+
+    if not showing and os.name != "nt" and os.geteuid() == 0:
+        print("uc lock: refused: run as root, it would change system files with root's power. "
+              "Run it as yourself.", file=sys.stderr)
+        return 2
+
+    known = [p.path for p in policies]
+    roots, forced = known, []
+    if args.paths:
+        roots = []
+        for given in args.paths:
+            path = Path(os.path.abspath(os.path.expanduser(given)))
+            if showing:
+                roots.append(path)  # showing changes nothing, so any path will do
+                continue
+            if path == HOME or HOME not in path.parents:
+                print(f"uc lock: refused: {shown(path)} is your home folder or outside it; "
+                      "that is never locked, even with --force", file=sys.stderr)
+                return 2
+            inside = [k for k in known if under(path, k)]
+            if inside:
+                # A symlinked folder on the way could lead outside: compare real locations.
+                root = max(inside, key=lambda k: len(k.parts))
+                if root.is_symlink():
+                    print(f"uc lock: refused: {shown(root)} is a symlink; fix that first", file=sys.stderr)
+                    return 2
+                real_root, real_parent = root.resolve(), path.parent.resolve()
+                if path != root and real_parent != real_root and real_root not in real_parent.parents:
+                    print(f"uc lock: refused: {shown(path)} reaches outside {shown(root)} through a symlink",
+                          file=sys.stderr)
+                    return 2
+            else:
+                if not args.force:
+                    print(f"uc lock: refused: {shown(path)} is not a known folder. Run it without --apply "
+                          "to look, add it to your config, or use --apply --force to lock it after a warning.",
+                          file=sys.stderr)
+                    return 2
+                real_home = HOME.resolve()
+                if real_home not in path.parent.resolve().parents and path.parent.resolve() != real_home:
+                    print(f"uc lock: refused: {shown(path)} reaches outside your home through a symlink",
+                          file=sys.stderr)
+                    return 2
+                forced.append(path)
+            roots.append(path)
+
+    if forced and not confirm(forced, policies):
+        print("uc lock: nothing changed.", file=sys.stderr)
+        return 2
+
+    report = Report(args.summary, counts_only)
+    try:
+        if not args.paths:
+            check_home(report)
+        for root in roots:
+            if not root.exists() and not root.is_symlink():
+                if not args.summary:
+                    print(f"absent: {shown(root)}")
+                continue
+            if os.name == "nt":
+                check_windows(root, not showing, report)
+            else:
+                check_posix(root, not showing, report, policies)
+    except Exception as error:  # the check itself failed
+        print(f"uc lock: check failed: {error}", file=sys.stderr)
+        return 2
+
+    if (report.hidden or report.hidden_fixed) and not args.summary:
+        print(f"in counts-only folders: {report.hidden} problems, {report.hidden_fixed} fixed (paths not shown)")
+    print(f"checked {report.checked}, problems {report.problems}, fixed {report.fixed}")
+    if report.problems and showing and not args.summary:
+        print("nothing changed; run with --apply to lock what can be locked")
+    return 1 if report.problems else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:  # output piped into head or similar, which stopped reading
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)

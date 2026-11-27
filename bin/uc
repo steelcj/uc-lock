@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""uc: run a uc tool by name, as git runs its subcommands.
+
+Version 0.1.0, provisional. A rough first script, to try and adjust.
+
+  uc lock [args]     runs uc-lock [args]
+  uc <name> [args]   runs uc-<name> [args], found on PATH
+  uc help            lists the uc tools on PATH
+  uc help <name>     runs uc-<name> --help
+
+Each tool is its own small program named uc-<name>, so any repository can add
+one by putting it on PATH. uc itself does nothing else.
+"""
+
+import os
+import shutil
+import sys
+
+VERSION = "0.1.0"
+
+
+def tools():
+    """Every uc-<name> on PATH, first one found wins, as the shell would pick."""
+    found = {}
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        try:
+            names = os.listdir(folder or ".")
+        except OSError:
+            continue
+        for name in names:
+            if not name.startswith("uc-"):
+                continue
+            stem = name[3:]
+            if os.name == "nt":
+                stem = os.path.splitext(stem)[0]
+            path = os.path.join(folder, name)
+            if stem and stem not in found and os.path.isfile(path) and os.access(path, os.X_OK):
+                found[stem] = path
+    return found
+
+
+def usage(out=sys.stdout):
+    names = sorted(tools())
+    print("usage: uc <tool> [args]    run uc-<tool>", file=out)
+    print("       uc help [<tool>]    list tools, or show a tool's help", file=out)
+    print("tools on PATH: " + (", ".join(names) if names else "none"), file=out)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        usage()
+        return 0
+    if argv[0] == "--version":
+        print(f"uc {VERSION}")
+        return 0
+    if argv[0] == "help":
+        if len(argv) == 1:
+            usage()
+            return 0
+        argv = [argv[1], "--help"]
+
+    name = argv[0]
+    if name.startswith("-") or os.sep in name or (os.altsep and os.altsep in name):
+        print(f"uc: not a tool name: {name}", file=sys.stderr)
+        return 2
+    program = shutil.which(f"uc-{name}")
+    if not program:
+        print(f"uc: no tool named {name} (looked for uc-{name} on PATH)", file=sys.stderr)
+        usage(sys.stderr)
+        return 2
+
+    args = [program] + argv[1:]
+    if os.name == "nt":
+        import subprocess
+        return subprocess.call([sys.executable, program] + argv[1:])
+    os.execv(program, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

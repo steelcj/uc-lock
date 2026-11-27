@@ -4,11 +4,21 @@
 
 Record every change worth telling the people who use this repository under `## [Unreleased]` in `CHANGELOG.md`, as the work is done. The release scripts never write changelog entries.
 
+## Tests
+
+Run the tests before every commit, from the repository root, as an ordinary user:
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+Run as root, the tests that lock are skipped, since `uc lock` refuses to lock as root. A change to what `uc lock` checks or changes comes with a test. Tests only ever work in a temporary home folder.
+
 ## Versions
 
 The repository's version is in `VERSION`, and follows [Semantic Versioning](https://semver.org/). It changes only when a release is cut, through `scripts/cut-release.py`, which calls `scripts/bump-version.py`.
 
-Documents under `en/docs/` carry their own versions, independent of the repository's version. A document's version changes when the document changes, by hand, as part of that change.
+Each tool in `bin/` carries its own version, shown by `--version`, raised by hand when the tool changes. Documents under `en/docs/` carry their own versions, independent of the repository's version. A document's version changes when the document changes, by hand, as part of that change.
 
 ## Releases
 
